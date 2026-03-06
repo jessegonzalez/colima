@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -21,6 +22,7 @@ import (
 	"github.com/abiosoft/colima/environment/container/incus"
 	"github.com/abiosoft/colima/environment/container/kubernetes"
 	"github.com/abiosoft/colima/util"
+	"github.com/abiosoft/colima/util/downloader"
 	"github.com/abiosoft/colima/util/osutil"
 	log "github.com/sirupsen/logrus"
 	"github.com/spf13/cobra"
@@ -45,7 +47,8 @@ Run 'colima template' to set the default configurations or 'colima start --edit'
 		"  colima start --arch aarch64\n" +
 		"  colima start --dns 1.1.1.1 --dns 8.8.8.8\n" +
 		"  colima start --dns-host example.com=1.2.3.4\n" +
-		"  colima start --kubernetes --k3s-arg=\"--disable=coredns,servicelb,traefik,local-storage,metrics-server\"",
+		"  colima start --gateway-address 192.168.6.2\n" +
+		"  colima start --kubernetes --k3s-arg='\"--disable=coredns,servicelb,traefik,local-storage,metrics-server\"'",
 	Args: cobra.MaximumNArgs(1),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		app := newApp()
@@ -104,6 +107,15 @@ Run 'colima template' to set the default configurations or 'colima start --edit'
 			}
 		}
 
+		// validate and set downloader if flag is specified (takes precedence over env var)
+		if cmd.Flag("downloader").Changed {
+			normalized, err := downloader.ValidateDownloader(startCmdArgs.Flags.Downloader)
+			if err != nil {
+				return err
+			}
+			downloader.SetDownloader(normalized)
+		}
+
 		return nil
 	},
 }
@@ -112,6 +124,7 @@ const (
 	defaultCPU               = 2
 	defaultMemory            = 2
 	defaultDisk              = 100
+	defaultRootDisk          = 20
 	defaultKubernetesVersion = kubernetes.DefaultVersion
 
 	defaultMountTypeQEMU = "sshfs"
@@ -140,6 +153,7 @@ var startCmdArgs struct {
 		SaveConfig              bool
 		LegacyCPU               int // for backward compatibility
 		Template                bool
+		Downloader              string // downloader to use (native, curl)
 	}
 }
 
@@ -154,7 +168,12 @@ func init() {
 	}
 
 	mounts := strings.Join([]string{defaultMountTypeQEMU, "9p", "virtiofs"}, ", ")
-	types := strings.Join([]string{"qemu", "vz"}, ", ")
+
+	vmTypes := []string{"qemu", "vz"}
+	if util.MacOS13OrNewerOnArm() {
+		vmTypes = append(vmTypes, "krunkit")
+	}
+	types := strings.Join(vmTypes, ", ")
 
 	saveConfigDefault := true
 	if envSaveConfig.Exists() {
@@ -163,11 +182,12 @@ func init() {
 
 	root.Cmd().AddCommand(startCmd)
 	startCmd.Flags().StringVarP(&startCmdArgs.Runtime, "runtime", "r", docker.Name, "container runtime ("+runtimes+")")
-	startCmd.Flags().BoolVar(&startCmdArgs.Flags.ActivateRuntime, "activate", true, "set as active Docker/Kubernetes context on startup")
+	startCmd.Flags().BoolVar(&startCmdArgs.Flags.ActivateRuntime, "activate", true, "set as active Docker/Kubernetes/Incus context on startup")
 	startCmd.Flags().IntVarP(&startCmdArgs.CPU, "cpus", "c", defaultCPU, "number of CPUs")
 	startCmd.Flags().StringVar(&startCmdArgs.CPUType, "cpu-type", "", "the CPU type, options can be checked with 'qemu-system-"+defaultArch+" -cpu help'")
 	startCmd.Flags().Float32VarP(&startCmdArgs.Memory, "memory", "m", defaultMemory, "memory in GiB")
 	startCmd.Flags().IntVarP(&startCmdArgs.Disk, "disk", "d", defaultDisk, "disk size in GiB")
+	startCmd.Flags().IntVar(&startCmdArgs.RootDisk, "root-disk", defaultRootDisk, "disk size in GiB for the root filesystem")
 	startCmd.Flags().StringVarP(&startCmdArgs.Arch, "arch", "a", defaultArch, "architecture (aarch64, x86_64)")
 	startCmd.Flags().BoolVarP(&startCmdArgs.Flags.Foreground, "foreground", "f", false, "Keep colima in the foreground")
 	startCmd.Flags().StringVar(&startCmdArgs.Hostname, "hostname", "", "custom hostname for the virtual machine")
@@ -175,7 +195,7 @@ func init() {
 	startCmd.Flags().BoolVar(&startCmdArgs.Flags.Template, "template", true, "use the template file for initial configuration")
 
 	// port forwarder
-	startCmd.Flags().StringVar(&startCmdArgs.PortForwarder, "port-forwarder", "ssh", "port forwarder to use (ssh, grpc)")
+	startCmd.Flags().StringVar(&startCmdArgs.PortForwarder, "port-forwarder", "ssh", "port forwarder to use (ssh, grpc, none)")
 
 	// retain cpu flag for backward compatibility
 	startCmd.Flags().IntVar(&startCmdArgs.Flags.LegacyCPU, "cpu", defaultCPU, "number of CPUs")
@@ -191,12 +211,14 @@ func init() {
 		startCmd.Flags().BoolVar(&startCmdArgs.Network.Address, "network-address", false, "assign reachable IP address to the VM")
 		startCmd.Flags().StringVar(&startCmdArgs.Network.Mode, "network-mode", "shared", "network mode (shared, bridged)")
 		startCmd.Flags().StringVar(&startCmdArgs.Network.BridgeInterface, "network-interface", "en0", "host network interface to use for bridged mode")
+		startCmd.Flags().BoolVar(&startCmdArgs.Network.PreferredRoute, "network-preferred-route", false, "use the assigned IP address as the preferred route for the VM (implies --network-address)")
 
 		// vm type
 		if util.MacOS13OrNewer() {
 			startCmd.Flags().StringVarP(&startCmdArgs.VMType, "vm-type", "t", defaultVMType, "virtual machine type ("+types+")")
 			if util.MacOS13OrNewerOnArm() {
 				startCmd.Flags().BoolVar(&startCmdArgs.VZRosetta, "vz-rosetta", false, "enable Rosetta for amd64 emulation")
+				startCmd.Flags().StringVar(&startCmdArgs.ModelRunner, "model-runner", "docker", "AI model runner (docker, ramalama)")
 				binfmtDesc += " (no-op if Rosetta is enabled)"
 			}
 		}
@@ -207,6 +229,9 @@ func init() {
 		}
 	}
 
+	// Gateway Address
+	startCmd.Flags().IPVar(&startCmdArgs.Network.GatewayAddress, "gateway-address", net.ParseIP("192.168.5.2"), "gateway address")
+
 	// binfmt
 	startCmd.Flags().BoolVar(&startCmdArgs.Flags.Binfmt, "binfmt", true, binfmtDesc)
 
@@ -216,7 +241,7 @@ func init() {
 	startCmd.Flags().BoolVar(&startCmdArgs.Flags.SaveConfig, "save-config", saveConfigDefault, "persist and overwrite config file with (newly) specified flags")
 
 	// mounts
-	startCmd.Flags().StringSliceVarP(&startCmdArgs.Flags.Mounts, "mount", "V", nil, "directories to mount, suffix ':w' for writable")
+	startCmd.Flags().StringSliceVarP(&startCmdArgs.Flags.Mounts, "mount", "V", nil, "directories to mount, suffix ':w' for writable, disable with 'none'")
 	startCmd.Flags().StringVar(&startCmdArgs.MountType, "mount-type", defaultMountType, "volume driver for the mount ("+mounts+")")
 	startCmd.Flags().BoolVar(&startCmdArgs.MountINotify, "mount-inotify", true, "propagate inotify file events to the VM")
 
@@ -231,6 +256,7 @@ func init() {
 	startCmd.Flags().StringVar(&startCmdArgs.Kubernetes.Version, "kubernetes-version", defaultKubernetesVersion, "must match a k3s version https://github.com/k3s-io/k3s/releases")
 	startCmd.Flags().StringSliceVar(&startCmdArgs.Flags.LegacyKubernetesDisable, "kubernetes-disable", nil, "components to disable for k3s e.g. traefik,servicelb")
 	startCmd.Flags().StringSliceVar(&startCmdArgs.Kubernetes.K3sArgs, "k3s-arg", defaultK3sArgs, "additional args to pass to k3s")
+	startCmd.Flags().IntVar(&startCmdArgs.Kubernetes.Port, "k3s-listen-port", 0, "k3s server listen port")
 	startCmd.Flag("with-kubernetes").Hidden = true
 	startCmd.Flag("kubernetes-disable").Hidden = true
 
@@ -240,6 +266,9 @@ func init() {
 	// dns
 	startCmd.Flags().IPSliceVarP(&startCmdArgs.Network.DNSResolvers, "dns", "n", nil, "DNS resolvers for the VM")
 	startCmd.Flags().StringSliceVar(&startCmdArgs.Flags.DNSHosts, "dns-host", nil, "custom DNS names to provide to resolver")
+
+	// download options
+	startCmd.Flags().StringVar(&startCmdArgs.Flags.Downloader, "downloader", downloader.DownloaderNative, "downloader to use (native, curl)")
 }
 
 func dnsHostsFromFlag(hosts []string) map[string]string {
@@ -263,6 +292,12 @@ func dnsHostsFromFlag(hosts []string) map[string]string {
 func mountsFromFlag(mounts []string) []config.Mount {
 	mnts := make([]config.Mount, len(mounts))
 	for i, mount := range mounts {
+
+		// if one of the parameters is none, treat as none.
+		if strings.ToLower(mount) == "none" {
+			return nil
+		}
+
 		str := strings.SplitN(mount, ":", 3)
 		mnt := config.Mount{Location: str[0]}
 
@@ -298,7 +333,7 @@ func setFlagDefaults(cmd *cobra.Command) {
 	// mount type
 	{
 		// convert mount type for qemu
-		if startCmdArgs.VMType != "vz" && startCmdArgs.MountType == defaultMountTypeVZ {
+		if startCmdArgs.VMType != "vz" && startCmdArgs.VMType != "krunkit" && startCmdArgs.MountType == defaultMountTypeVZ {
 			startCmdArgs.MountType = defaultMountTypeQEMU
 			if cmd.Flag("mount-type").Changed {
 				log.Warnf("%s is only available for 'vz' vmType, using %s", defaultMountTypeVZ, defaultMountTypeQEMU)
@@ -316,8 +351,17 @@ func setFlagDefaults(cmd *cobra.Command) {
 	// always enable nested virtualization for incus, if supported and not explicitly disabled.
 	if util.MacOSNestedVirtualizationSupported() {
 		if !cmd.Flag("nested-virtualization").Changed {
-			if startCmdArgs.Runtime == incus.Name && startCmdArgs.VMType == "vz" {
+			if startCmdArgs.Runtime == incus.Name && (startCmdArgs.VMType == "vz" || startCmdArgs.VMType == "krunkit") {
 				startCmdArgs.NestedVirtualization = true
+			}
+		}
+	}
+
+	// always enable network address for incus, if supported and not explicitly disabled
+	if util.MacOS13OrNewer() {
+		if !cmd.Flag("network-address").Changed {
+			if startCmdArgs.Runtime == incus.Name && startCmdArgs.VMType == "vz" {
+				startCmdArgs.Network.Address = true
 			}
 		}
 	}
@@ -458,6 +502,11 @@ func prepareConfig(cmd *cobra.Command) {
 	if !cmd.Flag("disk").Changed {
 		startCmdArgs.Disk = current.Disk
 	}
+	if !cmd.Flag("root-disk").Changed {
+		if current.RootDisk > 0 {
+			startCmdArgs.RootDisk = current.RootDisk
+		}
+	}
 	if !cmd.Flag("kubernetes").Changed {
 		startCmdArgs.Kubernetes.Enabled = current.Kubernetes.Enabled
 	}
@@ -467,8 +516,16 @@ func prepareConfig(cmd *cobra.Command) {
 	if !cmd.Flag("k3s-arg").Changed && current.Kubernetes.K3sArgs != nil {
 		startCmdArgs.Kubernetes.K3sArgs = current.Kubernetes.K3sArgs
 	}
+	if !cmd.Flag("k3s-listen-port").Changed && current.Kubernetes.Port > 0 {
+		startCmdArgs.Kubernetes.Port = current.Kubernetes.Port
+	}
 	if !cmd.Flag("runtime").Changed {
 		startCmdArgs.Runtime = current.Runtime
+	}
+	if util.MacOS13OrNewerOnArm() {
+		if !cmd.Flag("model-runner").Changed {
+			startCmdArgs.ModelRunner = current.ModelRunner
+		}
 	}
 	if !cmd.Flag("cpus").Changed {
 		startCmdArgs.CPU = current.CPU
@@ -506,6 +563,9 @@ func prepareConfig(cmd *cobra.Command) {
 	if !cmd.Flag("dns-host").Changed {
 		startCmdArgs.Network.DNSHosts = current.Network.DNSHosts
 	}
+	if !cmd.Flag("gateway-address").Changed {
+		startCmdArgs.Network.GatewayAddress = current.Network.GatewayAddress
+	}
 	if !cmd.Flag("env").Changed {
 		startCmdArgs.Env = current.Env
 	}
@@ -534,6 +594,9 @@ func prepareConfig(cmd *cobra.Command) {
 		}
 		if !cmd.Flag("network-interface").Changed {
 			startCmdArgs.Network.BridgeInterface = current.Network.BridgeInterface
+		}
+		if !cmd.Flag("network-preferred-route").Changed {
+			startCmdArgs.Network.PreferredRoute = current.Network.PreferredRoute
 		}
 		if util.MacOS13OrNewer() {
 			if !cmd.Flag("vm-type").Changed {

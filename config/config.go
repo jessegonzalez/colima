@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"net"
 
 	"github.com/abiosoft/colima/util"
@@ -30,6 +31,7 @@ var (
 type Config struct {
 	CPU      int               `yaml:"cpu,omitempty"`
 	Disk     int               `yaml:"disk,omitempty"`
+	RootDisk int               `yaml:"rootDisk,omitempty"`
 	Memory   float32           `yaml:"memory,omitempty"`
 	Arch     string            `yaml:"arch,omitempty"`
 	CPUType  string            `yaml:"cpuType,omitempty"`
@@ -59,6 +61,9 @@ type Config struct {
 	Runtime         string `yaml:"runtime,omitempty"`
 	ActivateRuntime *bool  `yaml:"autoActivate,omitempty"`
 
+	// ModelRunner is the AI model runner (docker, ramalama).
+	ModelRunner string `yaml:"modelRunner,omitempty"`
+
 	// Kubernetes configuration
 	Kubernetes Kubernetes `yaml:"kubernetes,omitempty"`
 
@@ -74,6 +79,7 @@ type Kubernetes struct {
 	Enabled bool     `yaml:"enabled"`
 	Version string   `yaml:"version"`
 	K3sArgs []string `yaml:"k3sArgs"`
+	Port    int      `yaml:"port,omitempty"`
 }
 
 // Network is VM network configuration
@@ -84,6 +90,8 @@ type Network struct {
 	HostAddresses   bool              `yaml:"hostAddresses"`
 	Mode            string            `yaml:"mode"` // shared, bridged
 	BridgeInterface string            `yaml:"interface"`
+	PreferredRoute  bool              `yaml:"preferredRoute"`
+	GatewayAddress  net.IP            `yaml:"gatewayAddress"`
 }
 
 // Mount is volume mount
@@ -93,9 +101,21 @@ type Mount struct {
 	Writable   bool   `yaml:"writable"`
 }
 
+// Provision modes managed by Colima (not passed to Lima).
+const (
+	ProvisionModeAfterBoot = "after-boot"
+	ProvisionModeReady     = "ready"
+)
+
 type Provision struct {
 	Mode   string `yaml:"mode"`
 	Script string `yaml:"script"`
+}
+
+// IsColimaMode returns true if the provision script is managed by Colima
+// rather than being passed to Lima.
+func (p Provision) IsColimaMode() bool {
+	return p.Mode == ProvisionModeAfterBoot || p.Mode == ProvisionModeReady
 }
 
 func (c Config) MountsOrDefault() []Mount {
@@ -122,9 +142,20 @@ func (c Config) Empty() bool { return c.Runtime == "" } // this may be better bu
 func (c Config) DriverLabel() string {
 	if util.MacOS13OrNewer() && c.VMType == "vz" {
 		return "macOS Virtualization.Framework"
+	} else if util.MacOS13OrNewerOnArm() && c.VMType == "krunkit" {
+		return "Krunkit"
 	}
 	return "QEMU"
 }
+
+// Disk is an instance disk size
+type Disk int
+
+// GiB returns the string represent of the disk in GiB.
+func (d Disk) GiB() string { return fmt.Sprintf("%dGiB", d) }
+
+// Int returns the disk size in bytes.
+func (d Disk) Int() int64 { return 1024 * 1024 * 1024 * int64(d) }
 
 // CtxKey returns the context key for config.
 func CtxKey() any {

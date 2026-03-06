@@ -33,16 +33,25 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 	if util.MacOS13OrNewer() && conf.VMType == limaconfig.VZ && sameArchitecture {
 		l.VMType = limaconfig.VZ
 
-		// Rosetta is only available on M1
+		// Rosetta is only available on Apple Silicon
 		if conf.VZRosetta && util.MacOS13OrNewerOnArm() {
 			if util.RosettaRunning() {
-				l.Rosetta.Enabled = true
-				l.Rosetta.BinFmt = true
+				l.VMOpts.VZOpts.Rosetta.Enabled = true
+				l.VMOpts.VZOpts.Rosetta.BinFmt = true
 			} else {
 				logrus.Warnln("Unable to enable Rosetta: Rosetta2 is not installed")
 				logrus.Warnln("Run 'softwareupdate --install-rosetta' to install Rosetta2")
 			}
 		}
+
+		if util.MacOSNestedVirtualizationSupported() {
+			l.NestedVirtualization = conf.NestedVirtualization
+		}
+	}
+
+	// when krunkit is chosen and OS version supports it
+	if util.MacOS13OrNewerOnArm() && conf.VMType == limaconfig.Krunkit && sameArchitecture {
+		l.VMType = limaconfig.Krunkit
 
 		if util.MacOSNestedVirtualizationSupported() {
 			l.NestedVirtualization = conf.NestedVirtualization
@@ -61,8 +70,8 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 	if conf.Memory > 0 {
 		l.Memory = fmt.Sprintf("%dMiB", uint32(conf.Memory*1024))
 	}
-	if conf.Disk > 0 {
-		l.Disk = fmt.Sprintf("%dGiB", conf.Disk)
+	if conf.RootDisk > 0 {
+		l.Disk = fmt.Sprintf("%dGiB", conf.RootDisk)
 	}
 	l.SSH = limaconfig.SSH{LocalPort: conf.SSHPort, LoadDotSSHPubKeys: false, ForwardAgent: conf.ForwardAgent}
 	l.Containerd = limaconfig.Containerd{System: false, User: false}
@@ -133,12 +142,16 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 
 		reachableIPAddress := true
 		if conf.Network.Address {
-			// vmnet is always used for incus runtime or bridged mode
-			if l.VMType == limaconfig.VZ && conf.Runtime != incus.Name && conf.Network.Mode != "bridged" {
+			metric := limautil.NetMetric
+			if conf.Network.PreferredRoute {
+				metric = limautil.NetMetricPreferred
+			}
+			// vmnet is used for bridged mode, otherwise VZ uses VZNAT
+			if l.VMType == limaconfig.VZ && conf.Network.Mode != "bridged" {
 				l.Networks = append(l.Networks, limaconfig.Network{
 					VZNAT:     true,
 					Interface: limautil.NetInterface,
-					Metric:    limautil.NetMetric,
+					Metric:    metric,
 				})
 			} else {
 				reachableIPAddress, _ = ctx.Value(daemon.CtxKey(vmnet.Name)).(bool)
@@ -155,7 +168,7 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 						l.Networks = append(l.Networks, limaconfig.Network{
 							Socket:    socketFile,
 							Interface: limautil.NetInterface,
-							Metric:    limautil.NetMetric,
+							Metric:    metric,
 						})
 
 						return nil
@@ -252,6 +265,7 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 				})
 		}
 
+		// incus socket
 		if conf.Runtime == incus.Name {
 			l.PortForwards = append(l.PortForwards,
 				limaconfig.PortForward{
@@ -261,56 +275,66 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 				})
 		}
 
-		// handle port forwarding to allow listening on 0.0.0.0
-		// bind 0.0.0.0
-		l.PortForwards = append(l.PortForwards,
-			limaconfig.PortForward{
-				GuestIPMustBeZero: true,
-				GuestIP:           net.IPv4zero,
-				GuestPortRange:    [2]int{1, 65535},
-				HostIP:            net.IPv4zero,
-				HostPortRange:     [2]int{1, 65535},
-				Proto:             limaconfig.TCP,
-			},
-			limaconfig.PortForward{
-				GuestIPMustBeZero: true,
-				GuestIP:           net.IPv4zero,
-				GuestPortRange:    [2]int{1, 65535},
-				HostIP:            net.IPv4zero,
-				HostPortRange:     [2]int{1, 65535},
-				Proto:             limaconfig.UDP,
-			},
-		)
-		// bind 127.0.0.1
-		l.PortForwards = append(l.PortForwards,
-			limaconfig.PortForward{
-				GuestIP:        net.ParseIP("127.0.0.1"),
-				GuestPortRange: [2]int{1, 65535},
-				HostIP:         net.ParseIP("127.0.0.1"),
-				HostPortRange:  [2]int{1, 65535},
-				Proto:          limaconfig.TCP,
-			},
-			limaconfig.PortForward{
-				GuestIP:        net.ParseIP("127.0.0.1"),
-				GuestPortRange: [2]int{1, 65535},
-				HostIP:         net.ParseIP("127.0.0.1"),
-				HostPortRange:  [2]int{1, 65535},
-				Proto:          limaconfig.UDP,
-			},
-		)
+		if conf.PortForwarder == "none" {
+			// disable port forwarding
+			l.PortForwards = append(l.PortForwards,
+				limaconfig.PortForward{
+					GuestIP: net.IPv4zero,
+					Proto:   "any",
+					Ignore:  true,
+				})
+		} else {
+			// handle port forwarding to allow listening on 0.0.0.0
+			// bind 0.0.0.0
+			l.PortForwards = append(l.PortForwards,
+				limaconfig.PortForward{
+					GuestIPMustBeZero: true,
+					GuestIP:           net.IPv4zero,
+					GuestPortRange:    [2]int{1, 65535},
+					HostIP:            net.IPv4zero,
+					HostPortRange:     [2]int{1, 65535},
+					Proto:             limaconfig.TCP,
+				},
+				limaconfig.PortForward{
+					GuestIPMustBeZero: true,
+					GuestIP:           net.IPv4zero,
+					GuestPortRange:    [2]int{1, 65535},
+					HostIP:            net.IPv4zero,
+					HostPortRange:     [2]int{1, 65535},
+					Proto:             limaconfig.UDP,
+				},
+			)
+			// bind 127.0.0.1
+			l.PortForwards = append(l.PortForwards,
+				limaconfig.PortForward{
+					GuestIP:        net.ParseIP("127.0.0.1"),
+					GuestPortRange: [2]int{1, 65535},
+					HostIP:         net.ParseIP("127.0.0.1"),
+					HostPortRange:  [2]int{1, 65535},
+					Proto:          limaconfig.TCP,
+				},
+				limaconfig.PortForward{
+					GuestIP:        net.ParseIP("127.0.0.1"),
+					GuestPortRange: [2]int{1, 65535},
+					HostIP:         net.ParseIP("127.0.0.1"),
+					HostPortRange:  [2]int{1, 65535},
+					Proto:          limaconfig.UDP,
+				},
+			)
 
-		// bind all host addresses when network address is not enabled
-		if !conf.Network.Address && conf.Network.HostAddresses {
-			for _, ip := range util.HostIPAddresses() {
-				l.PortForwards = append(l.PortForwards,
-					limaconfig.PortForward{
-						GuestIP:        ip,
-						GuestPortRange: [2]int{1, 65535},
-						HostIP:         ip,
-						HostPortRange:  [2]int{1, 65535},
-						Proto:          limaconfig.TCP,
-					},
-				)
+			// bind all host addresses when network address is not enabled
+			if !conf.Network.Address && conf.Network.HostAddresses {
+				for _, ip := range util.HostIPAddresses() {
+					l.PortForwards = append(l.PortForwards,
+						limaconfig.PortForward{
+							GuestIP:        ip,
+							GuestPortRange: [2]int{1, 65535},
+							HostIP:         ip,
+							HostPortRange:  [2]int{1, 65535},
+							Proto:          limaconfig.TCP,
+						},
+					)
+				}
 			}
 		}
 	}
@@ -326,12 +350,18 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 		}
 	}
 
+	/*
+		provision scripts for disk actions
+	*/
+
+	// ensure all volumes are mounted.
 	l.Provision = append(l.Provision, limaconfig.Provision{
 		Mode:   limaconfig.ProvisionModeSystem,
 		Script: "mount -a",
 	})
 
 	// trim mounted drive to recover disk space
+	// however problematic for incus
 	if conf.Runtime != incus.Name {
 		l.Provision = append(l.Provision, limaconfig.Provision{
 			Mode:   limaconfig.ProvisionModeSystem,
@@ -339,7 +369,15 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 		})
 	}
 
-	if len(conf.Mounts) == 0 {
+	// grow partition in case disk size has increased
+	l.Provision = append(l.Provision, limaconfig.Provision{
+		Mode:   limaconfig.ProvisionModeSystem,
+		Script: "resize2fs " + diskByLabelPath(config.CurrentProfile().ID) + " || true",
+	})
+
+	/* end */
+
+	if conf.Mounts != nil && len(conf.Mounts) == 0 {
 		l.Mounts = append(l.Mounts,
 			limaconfig.Mount{Location: "~", Writable: true},
 		)
@@ -376,8 +414,11 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 		}
 	}
 
-	// provision scripts
+	// provision scripts (only pass Lima-managed modes)
 	for _, script := range conf.Provision {
+		if script.IsColimaMode() {
+			continue
+		}
 		l.Provision = append(l.Provision, limaconfig.Provision{
 			Mode:   script.Mode,
 			Script: script.Script,
@@ -389,19 +430,25 @@ func newConf(ctx context.Context, conf config.Config) (l limaconfig.Config, err 
 
 type Arch = environment.Arch
 
+func selectPath(m config.Mount) (string, error) {
+	if m.MountPoint != "" {
+		return util.CleanPath(m.MountPoint)
+	}
+
+	return util.CleanPath(m.Location)
+}
+
 func checkOverlappingMounts(mounts []config.Mount) error {
 	for i := 0; i < len(mounts)-1; i++ {
+		a, err := selectPath(mounts[i])
+		if err != nil {
+			return err
+		}
 		for j := i + 1; j < len(mounts); j++ {
-			a, err := util.CleanPath(mounts[i].Location)
+			b, err := selectPath(mounts[j])
 			if err != nil {
 				return err
 			}
-
-			b, err := util.CleanPath(mounts[j].Location)
-			if err != nil {
-				return err
-			}
-
 			if strings.HasPrefix(a, b) || strings.HasPrefix(b, a) {
 				return fmt.Errorf("'%s' overlaps '%s'", a, b)
 			}
@@ -432,4 +479,15 @@ func ingressDisabled(disableFlags []string) bool {
 		}
 	}
 	return false
+}
+
+const diskLabelMaxLength = 16 // https://tldp.org/HOWTO/Partition/labels.html
+
+func diskByLabelPath(instanceId string) string {
+	name := "lima-" + instanceId
+	if len(name) > diskLabelMaxLength {
+		name = name[:diskLabelMaxLength]
+	}
+
+	return "/dev/disk/by-label/" + name
 }

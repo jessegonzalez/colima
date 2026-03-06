@@ -2,11 +2,15 @@ package docker
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/abiosoft/colima/cli"
 	"github.com/abiosoft/colima/config"
 	"github.com/abiosoft/colima/environment"
+	"github.com/abiosoft/colima/environment/guest/systemctl"
+	"github.com/abiosoft/colima/util"
 	"github.com/abiosoft/colima/util/debutil"
 )
 
@@ -20,8 +24,9 @@ func init() {
 }
 
 type dockerRuntime struct {
-	host  environment.HostActions
-	guest environment.GuestActions
+	host      environment.HostActions
+	guest     environment.GuestActions
+	systemctl systemctl.Systemctl
 	cli.CommandChain
 }
 
@@ -30,6 +35,7 @@ func newRuntime(host environment.HostActions, guest environment.GuestActions) en
 	return &dockerRuntime{
 		host:         host,
 		guest:        guest,
+		systemctl:    systemctl.New(guest),
 		CommandChain: cli.New(Name),
 	}
 }
@@ -76,10 +82,8 @@ func (d dockerRuntime) Provision(ctx context.Context) error {
 func (d dockerRuntime) Start(ctx context.Context) error {
 	a := d.Init(ctx)
 
-	// TODO: interval is high due to 0.6.3->0.6.4 docker-ce package transition
-	//       to ensure startup is successful
-	a.Retry("", time.Second, 120, func(int) error {
-		return d.guest.RunQuiet("sudo", "service", "docker", "start")
+	a.Retry("", time.Second, 60, func(int) error {
+		return d.systemctl.Start("docker.service")
 	})
 
 	// service startup takes few seconds, retry for a minute before giving up.
@@ -101,17 +105,17 @@ func (d dockerRuntime) Start(ctx context.Context) error {
 }
 
 func (d dockerRuntime) Running(ctx context.Context) bool {
-	return d.guest.RunQuiet("service", "docker", "status") == nil
+	return d.systemctl.Active("docker.service")
 }
 
-func (d dockerRuntime) Stop(ctx context.Context) error {
+func (d dockerRuntime) Stop(ctx context.Context, force bool) error {
 	a := d.Init(ctx)
 
 	a.Add(func() error {
 		if !d.Running(ctx) {
 			return nil
 		}
-		return d.guest.Run("sudo", "service", "docker", "stop")
+		return d.systemctl.Stop("docker.service", force)
 	})
 
 	// clear docker context settings
@@ -148,4 +152,34 @@ func (d *dockerRuntime) Update(ctx context.Context) (bool, error) {
 	}
 
 	return debutil.UpdateRuntime(ctx, d.guest, d, packages...)
+}
+
+// DataDirs represents the data disk for the container runtime.
+func DataDisk() environment.DataDisk {
+	return environment.DataDisk{
+		Dirs:   diskDirs,
+		FSType: "ext4",
+		PreMount: []string{
+			"systemctl stop docker.service",
+			"systemctl stop containerd.service",
+		},
+	}
+}
+
+var diskDirs = []environment.DiskDir{
+	{Name: "docker", Path: "/var/lib/docker"},
+	{Name: "containerd", Path: "/var/lib/containerd"},
+	{Name: "rancher", Path: "/var/lib/rancher"},
+	{Name: "cni", Path: "/var/lib/cni"},
+	{Name: "ramalama", Path: "/var/lib/ramalama"},
+}
+
+// DockerDir returns the path to Docker config.
+func DockerDir() string {
+	// if DOCKER_CONFIG env var is set, obey it.
+	if dir := os.Getenv("DOCKER_CONFIG"); dir != "" {
+		return dir
+	}
+
+	return filepath.Join(util.HomeDir(), ".docker")
 }

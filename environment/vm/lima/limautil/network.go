@@ -2,6 +2,7 @@ package limautil
 
 import (
 	"bytes"
+	"net"
 	"strings"
 )
 
@@ -9,7 +10,8 @@ import (
 const NetInterface = "col0"
 
 // network metric for the route
-const NetMetric = 300
+const NetMetric uint32 = 300
+const NetMetricPreferred uint32 = 100
 
 // IPAddress returns the ip address for profile.
 // It returns the PTP address if networking is enabled or falls back to 127.0.0.1.
@@ -49,4 +51,16 @@ func getIPAddress(profileID, interfaceName string) string {
 
 	_ = cmd.Run()
 	return strings.TrimSpace(buf.String())
+}
+
+type LimaNetworkConfig struct {
+	Mode    string `yaml:"mode"`
+	Gateway net.IP `yaml:"gateway"`
+	Netmask string `yaml:"netmask"`
+}
+
+type LimaNetwork struct {
+	Networks struct {
+		UserV2 LimaNetworkConfig `yaml:"user-v2"`
+	} `yaml:"networks"`
 }

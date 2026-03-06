@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/abiosoft/colima/cli"
 	"github.com/abiosoft/colima/config"
 	"github.com/abiosoft/colima/config/configmanager"
 	"github.com/abiosoft/colima/environment"
@@ -20,6 +21,7 @@ import (
 	"github.com/abiosoft/colima/environment/host"
 	"github.com/abiosoft/colima/environment/vm/lima"
 	"github.com/abiosoft/colima/environment/vm/lima/limautil"
+	"github.com/abiosoft/colima/store"
 	"github.com/abiosoft/colima/util"
 	"github.com/docker/go-units"
 	log "github.com/sirupsen/logrus"
@@ -29,7 +31,7 @@ type App interface {
 	Active() bool
 	Start(config.Config) error
 	Stop(force bool) error
-	Delete() error
+	Delete(data, force bool) error
 	SSH(args ...string) error
 	Status(extended bool, json bool) error
 	Version() error
@@ -121,6 +123,9 @@ func (c colimaApp) Start(conf config.Config) error {
 		return fmt.Errorf("error starting vm: %w", err)
 	}
 
+	// run after-boot provision scripts
+	c.runProvisionScripts(conf, config.ProvisionModeAfterBoot)
+
 	// provision and start container runtimes
 	for _, cont := range containers {
 		log := log.WithField("context", cont.Name())
@@ -133,6 +138,9 @@ func (c colimaApp) Start(conf config.Config) error {
 			return fmt.Errorf("error starting %s: %w", cont.Name(), err)
 		}
 	}
+
+	// run ready provision scripts
+	c.runProvisionScripts(conf, config.ProvisionModeReady)
 
 	// persist the current runtime
 	if err := c.setRuntime(conf.Runtime); err != nil {
@@ -152,6 +160,21 @@ func (c colimaApp) Start(conf config.Config) error {
 	return nil
 }
 
+func (c colimaApp) runProvisionScripts(conf config.Config, mode string) {
+	var failed bool
+	for _, s := range conf.Provision {
+		if s.Mode != mode {
+			continue
+		}
+		if err := c.guest.Run("sh", "-c", s.Script); err != nil {
+			failed = true
+		}
+	}
+	if failed {
+		log.Warnln(fmt.Errorf("error running %s provision script(s)", mode))
+	}
+}
+
 func (c colimaApp) Stop(force bool) error {
 	ctx := context.Background()
 	log.Println("stopping", config.CurrentProfile().DisplayName)
@@ -159,8 +182,8 @@ func (c colimaApp) Stop(force bool) error {
 	// the order for stop is:
 	//   container stop -> vm stop
 
-	// stop container runtimes if not a forceful shutdown
-	if c.guest.Running(ctx) && !force {
+	// stop container runtimes
+	if c.guest.Running(ctx) {
 		containers, err := c.currentContainerEnvironments(ctx)
 		if err != nil {
 			log.Warnln(fmt.Errorf("error retrieving runtimes: %w", err))
@@ -173,7 +196,7 @@ func (c colimaApp) Stop(force bool) error {
 			log := log.WithField("context", cont.Name())
 			log.Println("stopping ...")
 
-			if err := cont.Stop(ctx); err != nil {
+			if err := cont.Stop(ctx, force); err != nil {
 				// failure to stop a container runtime is not fatal
 				// it is only meant for graceful shutdown.
 				// the VM will shut down anyways.
@@ -196,7 +219,29 @@ func (c colimaApp) Stop(force bool) error {
 	return nil
 }
 
-func (c colimaApp) Delete() error {
+func (c colimaApp) Delete(data, force bool) error {
+	confirmContainerDestruction := func() bool {
+		return cli.Prompt("\033[31m\033[1mthis will delete ALL container data. Are you sure you want to continue")
+	}
+
+	s, _ := store.Load()
+	diskInUse := s.DiskFormatted
+
+	if !force {
+		y := cli.Prompt("are you sure you want to delete " + config.CurrentProfile().DisplayName + " and all settings")
+		if !y {
+			return nil
+		}
+
+		// runtime disk not in use or data deletion is requested,
+		// deletion deletes all data, warn accordingly.
+		if !diskInUse || data {
+			if y := confirmContainerDestruction(); !y {
+				return nil
+			}
+		}
+	}
+
 	ctx := context.Background()
 	log.Println("deleting", config.CurrentProfile().DisplayName)
 
@@ -214,7 +259,6 @@ func (c colimaApp) Delete() error {
 			log.Warnln(fmt.Errorf("error retrieving runtimes: %w", err))
 		}
 		for _, cont := range containers {
-
 			log := log.WithField("context", cont.Name())
 			log.Println("deleting ...")
 
@@ -233,6 +277,18 @@ func (c colimaApp) Delete() error {
 	// delete configs
 	if err := configmanager.Teardown(); err != nil {
 		return fmt.Errorf("error deleting configs: %w", err)
+	}
+
+	// delete runtime disk if disk in use and data deletion is requested
+	if diskInUse && data {
+		log.Println("deleting container data")
+		if err := limautil.DeleteDisk(); err != nil {
+			return fmt.Errorf("error deleting container data: %w", err)
+		}
+
+		if err := store.Reset(); err != nil {
+			log.Trace("error resetting store: %w", err)
+		}
 	}
 
 	log.Println("done")
@@ -463,6 +519,17 @@ func (c colimaApp) currentRuntime(ctx context.Context) (string, error) {
 }
 
 func (c colimaApp) setRuntime(runtime string) error {
+	err := store.Set(func(s *store.Store) {
+		// update runtime if runtime disk is in use
+		if s.DiskFormatted {
+			s.DiskRuntime = runtime
+		}
+	})
+
+	if err != nil {
+		log.Traceln(fmt.Errorf("error persisting store: %w", err))
+	}
+
 	return c.guest.Set(environment.ContainerRuntimeKey, runtime)
 }
 

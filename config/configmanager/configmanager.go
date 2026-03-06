@@ -2,15 +2,13 @@ package configmanager
 
 import (
 	"fmt"
+	"net"
 	"os"
-	"path/filepath"
 	"strings"
 
-	"github.com/abiosoft/colima/cli"
 	"github.com/abiosoft/colima/config"
 	"github.com/abiosoft/colima/util"
 	"github.com/abiosoft/colima/util/yamlutil"
-	"github.com/sirupsen/logrus"
 	"gopkg.in/yaml.v3"
 )
 
@@ -33,13 +31,6 @@ func SaveToFile(c config.Config, file string) error {
 	return yamlutil.Save(c, file)
 }
 
-// oldConfigFile returns the path to config file of versions <0.4.0.
-// TODO: remove later, only for backward compatibility
-func oldConfigFile() string {
-	_, configFileName := filepath.Split(config.CurrentProfile().File())
-	return filepath.Join(os.Getenv("HOME"), "."+config.CurrentProfile().ID, configFileName)
-}
-
 // LoadFrom loads config from file.
 func LoadFrom(file string) (config.Config, error) {
 	var c config.Config
@@ -59,7 +50,7 @@ func LoadFrom(file string) (config.Config, error) {
 // ValidateConfig validates config before we use it
 func ValidateConfig(c config.Config) error {
 	validMountTypes := map[string]bool{"9p": true, "sshfs": true}
-	validPortForwarders := map[string]bool{"grpc": true, "ssh": true}
+	validPortForwarders := map[string]bool{"grpc": true, "ssh": true, "none": true}
 
 	if util.MacOS13OrNewer() {
 		validMountTypes["virtiofs"] = true
@@ -71,11 +62,22 @@ func ValidateConfig(c config.Config) error {
 	if util.MacOS13OrNewer() {
 		validVMTypes["vz"] = true
 	}
+	if util.MacOS13OrNewerOnArm() {
+		validVMTypes["krunkit"] = true
+	}
+	if c.VMType == "krunkit" && !util.MacOS13OrNewerOnArm() {
+		return fmt.Errorf("vmType 'krunkit' is only available on macOS with Apple Silicon")
+	}
 	if _, ok := validVMTypes[c.VMType]; !ok {
 		return fmt.Errorf("invalid vmType: '%s'", c.VMType)
 	}
 	if c.VMType == "qemu" {
 		if err := util.AssertQemuImg(); err != nil {
+			return fmt.Errorf("cannot use vmType: '%s', error: %w", c.VMType, err)
+		}
+	}
+	if c.VMType == "krunkit" {
+		if err := util.AssertKrunkit(); err != nil {
 			return fmt.Errorf("cannot use vmType: '%s', error: %w", c.VMType, err)
 		}
 	}
@@ -90,28 +92,22 @@ func ValidateConfig(c config.Config) error {
 		return fmt.Errorf("invalid port forwarder: '%s'", c.PortForwarder)
 	}
 
+	if c.Network.GatewayAddress != nil {
+		if err := validateGatewayAddress(c.Network.GatewayAddress); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
 // Load loads the config.
 // Error is only returned if the config file exists but could not be loaded.
 // No error is returned if the config file does not exist.
-func Load() (config.Config, error) {
+func Load() (c config.Config, err error) {
 	f := config.CurrentProfile().File()
 	if _, err := os.Stat(f); err != nil {
-		oldF := oldConfigFile()
-
-		// config file does not exist, check older version for backward compatibility
-		if _, err := os.Stat(oldF); err != nil {
-			return config.Config{}, nil
-		}
-
-		// older version exists
-		logrus.Infof("settings from older %s version detected and copied", config.AppName)
-		if err := cli.Command("cp", oldF, f).Run(); err != nil {
-			logrus.Warn(fmt.Errorf("error copying config: %w, proceeding with defaults", err))
-			return config.Config{}, nil
-		}
+		return c, nil
 	}
 
 	return LoadFrom(f)
@@ -128,5 +124,21 @@ func Teardown() error {
 	if _, err := os.Stat(dir); err == nil {
 		return os.RemoveAll(dir)
 	}
+	return nil
+}
+
+// Validates that gateway is a valid IPv4 address and that the last octet is “2”.
+// Lima uses the last octet as 2 for gateways.
+func validateGatewayAddress(gateway net.IP) error {
+	ip4 := gateway.To4()
+	if ip4 == nil {
+		return fmt.Errorf("gateway %q is not IPv4", gateway)
+	}
+
+	// Check last octet
+	if ip4[3] != 2 {
+		return fmt.Errorf("the last octet of gateway %q is not 2", gateway)
+	}
+
 	return nil
 }
