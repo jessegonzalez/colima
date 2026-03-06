@@ -17,7 +17,10 @@ import (
 	"github.com/abiosoft/colima/util/debutil"
 )
 
-const incusBridgeInterface = "incusbr0"
+const (
+	incusBridgeInterface = "incusbr0"
+	incusDiskBufferGiB   = 5
+)
 
 func newRuntime(host environment.HostActions, guest environment.GuestActions) environment.Container {
 	return &incusRuntime{
@@ -64,7 +67,7 @@ func (c *incusRuntime) Provision(ctx context.Context) error {
 		Disk      int
 		Interface string
 	}
-	value.Disk = conf.Disk - 5 // use all disk except 5GiB. TODO: revisit.
+	value.Disk = conf.Disk - incusDiskBufferGiB
 	value.Interface = incusBridgeInterface
 
 	buf, err := util.ParseTemplate(configYaml, value)
