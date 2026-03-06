@@ -2,7 +2,7 @@ package limautil
 
 import (
 	"bytes"
-	"strings"
+	"encoding/json"
 )
 
 // network interface for shared network in the virtual machine.
@@ -41,12 +41,28 @@ func InternalIPAddress(profileID string) string {
 
 func getIPAddress(profileID, interfaceName string) string {
 	var buf bytes.Buffer
-	// TODO: this should be less hacky
-	cmd := Limactl("shell", profileID, "sh", "-c",
-		`ip -4 addr show `+interfaceName+` | grep inet | awk -F' ' '{print $2 }' | cut -d/ -f1`)
+	cmd := Limactl("shell", profileID, "ip", "-j", "-4", "addr", "show", interfaceName)
 	cmd.Stderr = nil
 	cmd.Stdout = &buf
 
-	_ = cmd.Run()
-	return strings.TrimSpace(buf.String())
+	if err := cmd.Run(); err != nil {
+		return ""
+	}
+
+	return parseIPAddress(buf.Bytes())
+}
+
+func parseIPAddress(jsonOutput []byte) string {
+	var info []struct {
+		AddrInfo []struct {
+			Local string `json:"local"`
+		} `json:"addr_info"`
+	}
+	if err := json.Unmarshal(jsonOutput, &info); err != nil {
+		return ""
+	}
+	if len(info) > 0 && len(info[0].AddrInfo) > 0 {
+		return info[0].AddrInfo[0].Local
+	}
+	return ""
 }
