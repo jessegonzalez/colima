@@ -197,7 +197,7 @@ func (c kubernetesRuntime) deleteAllContainers() error {
 
 	args = append(args, strings.Fields(ids)...)
 
-	return c.guest.Run("sudo", "sh", "-c", strings.Join(args, " "))
+	return c.guest.Run(append([]string{"sudo"}, args...)...)
 }
 
 func (c kubernetesRuntime) stopAllContainers() error {
@@ -219,7 +219,7 @@ func (c kubernetesRuntime) stopAllContainers() error {
 
 	args = append(args, strings.Fields(ids)...)
 
-	return c.guest.Run("sudo", "sh", "-c", strings.Join(args, " "))
+	return c.guest.Run(append([]string{"sudo"}, args...)...)
 }
 
 func (c kubernetesRuntime) runningContainerIDs() string {
@@ -229,7 +229,19 @@ func (c kubernetesRuntime) runningContainerIDs() string {
 	case containerd.Name:
 		args = []string{"sudo", "nerdctl", "-n", "k8s.io", "ps", "-q"}
 	case docker.Name:
-		args = []string{"sudo", "sh", "-c", `docker ps --format '{{.Names}}'| grep "k8s_"`}
+		// use names to identify k3s containers
+		// names are prefixed with k8s_
+		out, err := c.guest.RunOutput("sudo", "docker", "ps", "--format", "{{.Names}}")
+		if err != nil {
+			return ""
+		}
+		var ids []string
+		for _, line := range strings.Split(out, "\n") {
+			if strings.HasPrefix(line, "k8s_") {
+				ids = append(ids, line)
+			}
+		}
+		return strings.Join(ids, " ")
 	default:
 		return ""
 	}
@@ -238,7 +250,7 @@ func (c kubernetesRuntime) runningContainerIDs() string {
 	if ids == "" {
 		return ""
 	}
-	return strings.ReplaceAll(ids, "\n", " ")
+	return strings.ReplaceAll(strings.TrimSpace(ids), "\n", " ")
 }
 
 func (c kubernetesRuntime) Teardown(ctx context.Context) error {
